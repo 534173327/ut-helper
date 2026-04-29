@@ -1,0 +1,408 @@
+"""Session: the interactive REPL that ties everything together.
+
+Holds the current project namespace, chat history, agent, tools, memory
+store. Dispatches slash commands and delegates free-text input to the agent.
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import httpx
+from prompt_toolkit import PromptSession
+from prompt_toolkit.history import InMemoryHistory
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+
+from .config import AppConfig, CONFIG_DIR, MEMORY_DIR, load_config, interactive_setup
+from .ga_core.agent_loop import Agent, AgentConfig
+from .ga_core.llmcore import LLMClient, LLMMessage
+from .ga_core.memory import MemoryStore
+from .ga_core.reflect import reflect_and_store, transcript_to_text
+from .ga_core.tools import ToolRegistry
+from .sops import load as load_sop
+from .tools.github_client import GitHubClient, parse_repo, RepoRef
+from .tools.html_export import md_to_html
+from .tools.registry import register_all as register_tools
+
+
+def _print_error(console: Console, e: BaseException) -> None:
+    """Render actionable error info, especially for HTTP failures. (BUG-008.4)"""
+    if isinstance(e, httpx.HTTPStatusError):
+        status = e.response.status_code
+        body = (e.response.text or "")[:500]
+        console.print(
+            f"[red]HTTP {status}:[/red] {e.request.method} {e.request.url}\n"
+            f"[dim]{body}[/dim]"
+        )
+    elif isinstance(e, httpx.HTTPError):
+        console.print(f"[red]网络错误：[/red]{type(e).__name__}: {e}")
+    else:
+        console.print(f"[red]出错了：[/red]{type(e).__name__}: {e}")
+
+
+HELP_TEXT = """可用命令：
+  /doc [--html]     为当前项目生成介绍文档
+  /learn            学习路径建议
+  /optimize         优化建议
+  /extend           二开建议
+  /switch <url>     切换到另一个 GitHub 项目
+  /clear            清除当前对话上下文（记忆保留）
+  /config           重新运行配置向导
+  /help             显示此帮助
+  /exit             退出
+
+直接输入 GitHub URL 开始分析；分析完成后可自由提问。
+"""
+
+
+@dataclass
+class Session:
+    cfg: AppConfig
+    console: Console
+    memory: MemoryStore
+    llm: LLMClient
+    gh: GitHubClient
+    registry: ToolRegistry
+    output_dir: Path
+
+    current_repo: RepoRef | None = None
+    history: list[LLMMessage] = field(default_factory=list)
+
+    @property
+    def namespace(self) -> str:
+        return self.current_repo.slug if self.current_repo else "_no_project_"
+
+
+def _build_system_prompt(cfg: AppConfig, memory: MemoryStore, repo: RepoRef | None) -> str:
+    parts = [memory.read_l0()]
+
+    if cfg.ui.language == "zh":
+        lang_rule = "使用简体中文回答。"
+    elif cfg.ui.language == "en":
+        lang_rule = "Respond in English."
+    else:
+        lang_rule = "默认使用用户输入的语言回答；无法判断时使用中文。"
+    parts.append(f"\n## 语言策略\n{lang_rule}")
+
+    # Attach bundled SOPs as built-in skills.
+    parts.append("\n## 内置 SOPs\n以下是你处理常见任务时应遵循的 SOP。")
+    for name in ["project_analyze", "doc_generate", "learn_path", "optimize_suggest", "extend_suggest"]:
+        text = load_sop(name)
+        if text:
+            parts.append(f"\n<<SOP:{name}>>\n{text}\n<</SOP>>")
+
+    # Attach evolved skills.
+    evolved = memory.list_skills()
+    if evolved:
+        parts.append("\n## 自进化沉淀的 Skills")
+        for sid in evolved[:20]:
+            s = memory.read_skill(sid)
+            if s:
+                parts.append(f"\n<<EvolvedSkill:{sid}>>\n{s}\n<</EvolvedSkill>>")
+
+    if repo is not None:
+        state = memory.load_state(repo.slug)
+        if state.l2_facts:
+            import json as _json
+            parts.append(
+                f"\n## 当前项目已知事实（L2，{repo.slug}）\n"
+                f"```json\n{_json.dumps(state.l2_facts, ensure_ascii=False, indent=2)}\n```"
+            )
+        parts.append(
+            f"\n## 当前项目\n{repo.slug}（默认分支和文件请通过工具获取）。"
+        )
+    else:
+        parts.append("\n## 当前项目\n尚未选定项目。用户输入 GitHub URL 后进入分析流程。")
+
+    parts.append(
+        "\n## 工作方式\n"
+        "- 遇到未知信息先用 github_* 工具获取，再回答。\n"
+        "- 生成文档时调用 write_output 保存。\n"
+        "- 控制 token：按需读文件，不要一次性拉大批文件。\n"
+    )
+    return "\n".join(parts)
+
+
+def _build_session(cfg: AppConfig) -> Session:
+    console = Console()
+    memory = MemoryStore(MEMORY_DIR)
+    llm = LLMClient(
+        base_url=cfg.llm.base_url,
+        api_key=cfg.llm.api_key,
+        model=cfg.llm.model,
+    )
+    gh = GitHubClient(token=cfg.github.token)
+    registry = ToolRegistry()
+    output_dir = Path(cfg.ui.output_dir).expanduser().resolve()
+    register_tools(registry, gh, output_dir)
+    return Session(
+        cfg=cfg,
+        console=console,
+        memory=memory,
+        llm=llm,
+        gh=gh,
+        registry=registry,
+        output_dir=output_dir,
+    )
+
+
+def _run_agent(
+    sess: Session,
+    user_input: str,
+    *,
+    task_type: str = "chat",
+) -> tuple[str, list[Path]]:
+    """Run one agent turn. Returns (final_text, files_written_by_tools)."""
+    sys_prompt = _build_system_prompt(sess.cfg, sess.memory, sess.current_repo)
+
+    event_lines: list[str] = []
+    written_files: list[Path] = []
+
+    def on_event(kind: str, payload: str) -> None:
+        if kind == "tool_call":
+            event_lines.append(f"→ tool: {payload}")
+            sess.console.print(f"[dim]→ tool: {payload[:120]}[/dim]")
+        elif kind == "tool_result":
+            event_lines.append(f"← {payload}")
+            # Extract actually-written paths from write_output results so that
+            # callers (e.g. /doc --html) don't have to guess the filename. (BUG-007)
+            if payload.startswith("write_output -> "):
+                body = payload[len("write_output -> "):]
+                try:
+                    import json as _json
+                    obj = _json.loads(body.rstrip(".").split("...<truncated>")[0])
+                    if isinstance(obj, dict) and obj.get("written"):
+                        written_files.append(Path(obj["written"]))
+                except Exception:  # noqa: BLE001
+                    pass
+        elif kind == "assistant_thought" and payload.strip():
+            sess.console.print(f"[dim italic]{payload[:200]}[/dim italic]")
+
+    agent = Agent(
+        llm=sess.llm,
+        tools=sess.registry,
+        system_prompt=sys_prompt,
+        config=AgentConfig(max_steps=12, on_event=on_event),
+    )
+    result = agent.run(user_input, history=sess.history)
+
+    # Append only the user turn and the final assistant text to history
+    # (tool turns stay inside the agent run, not global history, to save tokens).
+    sess.history.append(LLMMessage(role="user", content=user_input))
+    sess.history.append(LLMMessage(role="assistant", content=result.final_text))
+
+    # Self-evolution trigger: for substantive tasks with tool usage.
+    if task_type != "chat" and result.tool_calls_made >= 2:
+        try:
+            transcript = transcript_to_text(result.messages)
+            skill_id = reflect_and_store(sess.llm, sess.memory, task_type, transcript)
+            if skill_id:
+                sess.console.print(f"[dim]↳ 已沉淀 Skill: {skill_id}[/dim]")
+        except Exception as e:  # noqa: BLE001
+            sess.console.print(f"[dim]↳ reflect 失败：{e}[/dim]")
+
+    return result.final_text, written_files
+
+
+def _cmd_switch(sess: Session, arg: str) -> None:
+    repo = parse_repo(arg)
+    if repo is None:
+        sess.console.print("[red]无法解析为 GitHub 仓库：[/red]" + arg)
+        return
+    _switch_to(sess, repo)
+
+
+def _switch_to(sess: Session, repo: RepoRef) -> None:
+    # Archive current session if any.
+    if sess.current_repo is not None and sess.history:
+        sess.memory.archive_session(
+            sess.current_repo.slug,
+            [m.to_dict() for m in sess.history],
+            meta={"ended_at": "switch"},
+        )
+    sess.current_repo = repo
+    sess.history = []
+    sess.console.print(
+        Panel.fit(
+            f"已切换到 [bold cyan]{repo.slug}[/bold cyan]\n正在分析项目…",
+            border_style="cyan",
+        )
+    )
+    # Kick off an analysis round.
+    text, _ = _run_agent(
+        sess,
+        user_input=(
+            f"用户刚刚选定 GitHub 项目 {repo.slug}。请按 SOP:project_analyze 走一遍，"
+            f"最后给出一份简短的项目速写（用户语言默认中文）。"
+        ),
+        task_type="project_analyze",
+    )
+    sess.console.print(Markdown(text))
+
+
+def _cmd_doc(sess: Session, arg: str) -> None:
+    if sess.current_repo is None:
+        sess.console.print("[yellow]还没选定项目。先贴一个 GitHub URL。[/yellow]")
+        return
+    want_html = "--html" in arg
+    repo = sess.current_repo
+    filename = f"{repo.owner}-{repo.repo}/README.md"
+    prompt = (
+        f"为当前项目 {repo.slug} 生成项目介绍文档，严格遵循 SOP:doc_generate。"
+        f"最终必须调用 write_output 写入文件，filename='{filename}'，content 为完整 Markdown。"
+    )
+    text, written = _run_agent(sess, prompt, task_type="doc_generate")
+    sess.console.print(Markdown(text))
+
+    # HTML export if requested. Prefer the actual file written by write_output;
+    # fall back to the most recent markdown under the repo's output folder. (BUG-007)
+    if want_html:
+        md_path: Path | None = None
+        for p in reversed(written):
+            if p.suffix.lower() == ".md" and p.exists():
+                md_path = p
+                break
+        if md_path is None:
+            preferred = sess.output_dir / filename
+            if preferred.exists():
+                md_path = preferred
+            else:
+                # Last resort: newest *.md anywhere under <output_dir>/<owner>-<repo>/
+                repo_dir = sess.output_dir / f"{repo.owner}-{repo.repo}"
+                if repo_dir.exists():
+                    candidates = sorted(repo_dir.rglob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if candidates:
+                        md_path = candidates[0]
+
+        if md_path is None:
+            sess.console.print(
+                "[yellow]未发现已生成的 Markdown，无法导出 HTML。"
+                "请检查 write_output 是否成功执行。[/yellow]"
+            )
+        else:
+            html = md_to_html(md_path.read_text(encoding="utf-8"), title=repo.slug)
+            html_path = md_path.with_suffix(".html")
+            html_path.write_text(html, encoding="utf-8")
+            sess.console.print(f"[green]HTML 已导出：[/green]{html_path}")
+
+
+def _cmd_generic(sess: Session, sop_hint: str, task_type: str) -> None:
+    if sess.current_repo is None:
+        sess.console.print("[yellow]还没选定项目。先贴一个 GitHub URL。[/yellow]")
+        return
+    prompt = f"针对当前项目 {sess.current_repo.slug}，严格遵循 {sop_hint}。"
+    text, _ = _run_agent(sess, prompt, task_type=task_type)
+    sess.console.print(Markdown(text))
+
+
+def _save_state_snapshot(sess: Session) -> None:
+    if sess.current_repo is None:
+        return
+    # Persist L2 accumulated facts (minimal: last assistant summary of project).
+    state = sess.memory.load_state(sess.current_repo.slug)
+    state.l2_facts.setdefault("last_seen", sess.current_repo.slug)
+    sess.memory.save_state(sess.current_repo.slug, state)
+
+
+def run_repl(cfg: AppConfig) -> None:
+    sess = _build_session(cfg)
+    console = sess.console
+
+    console.print(
+        Panel.fit(
+            "[bold cyan]ut-helper[/bold cyan] — 开源项目学习 Agent\n"
+            "贴一个 GitHub URL 开始学习，或输入 [bold]/help[/bold] 查看命令。",
+            border_style="cyan",
+        )
+    )
+
+    pt = PromptSession(history=InMemoryHistory())
+
+    while True:
+        try:
+            line = pt.prompt("» ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]再见。[/dim]")
+            break
+        if not line:
+            continue
+
+        # Slash commands.
+        if line.startswith("/"):
+            parts = line.split(None, 1)
+            cmd = parts[0].lower()
+            arg = parts[1] if len(parts) > 1 else ""
+
+            if cmd in ("/exit", "/quit"):
+                _save_state_snapshot(sess)
+                if sess.current_repo and sess.history:
+                    sess.memory.archive_session(
+                        sess.current_repo.slug,
+                        [m.to_dict() for m in sess.history],
+                        meta={"ended_at": "exit"},
+                    )
+                console.print("[dim]再见。[/dim]")
+                break
+            if cmd == "/help":
+                console.print(HELP_TEXT)
+                continue
+            if cmd == "/config":
+                interactive_setup(sess.cfg)
+                # reload
+                sess.cfg = load_config()
+                sess.llm = LLMClient(
+                    base_url=sess.cfg.llm.base_url,
+                    api_key=sess.cfg.llm.api_key,
+                    model=sess.cfg.llm.model,
+                )
+                sess.gh = GitHubClient(token=sess.cfg.github.token)
+                sess.registry = ToolRegistry()
+                sess.output_dir = Path(sess.cfg.ui.output_dir).expanduser().resolve()
+                register_tools(sess.registry, sess.gh, sess.output_dir)
+                continue
+            if cmd == "/clear":
+                sess.history = []
+                console.print("[dim]对话上下文已清除（记忆保留）。[/dim]")
+                continue
+            if cmd == "/switch":
+                if not arg:
+                    console.print("[yellow]用法：/switch <github_url_or_slug>[/yellow]")
+                    continue
+                _cmd_switch(sess, arg)
+                continue
+            if cmd == "/doc":
+                _cmd_doc(sess, arg)
+                continue
+            if cmd == "/learn":
+                _cmd_generic(sess, "SOP:learn_path", task_type="learn_path")
+                continue
+            if cmd == "/optimize":
+                _cmd_generic(sess, "SOP:optimize_suggest", task_type="optimize_suggest")
+                continue
+            if cmd == "/extend":
+                _cmd_generic(sess, "SOP:extend_suggest", task_type="extend_suggest")
+                continue
+            console.print(f"[yellow]未知命令：{cmd}。输入 /help 查看。[/yellow]")
+            continue
+
+        # Free-text input: if it parses as a GitHub URL, switch project; else chat.
+        repo = parse_repo(line)
+        if repo is not None:
+            _switch_to(sess, repo)
+            continue
+
+        if sess.current_repo is None:
+            console.print(
+                "[yellow]还没选定项目。请先贴一个 GitHub URL（如 https://github.com/pallets/flask）。[/yellow]"
+            )
+            continue
+
+        try:
+            text, _ = _run_agent(sess, line, task_type="chat")
+            console.print(Markdown(text))
+        except Exception as e:  # noqa: BLE001
+            _print_error(console, e)

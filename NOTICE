@@ -1,0 +1,11 @@
+ut-helper
+=========
+
+This project includes code derived from GenericAgent
+(https://github.com/lsdefine/GenericAgent), licensed under the MIT License.
+
+The derived code lives under `ut_helper/ga_core/` and has been trimmed and
+adapted for use as the core agent runtime (agent loop, layered memory,
+reflection / self-evolution, LLM abstraction, and atomic tools).
+
+Original copyright notice is preserved in the respective source files.
