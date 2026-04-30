@@ -45,7 +45,10 @@ def _print_error(console: Console, e: BaseException) -> None:
 
 
 HELP_TEXT = """可用命令：
-  /doc [--html]     为当前项目生成介绍文档
+  /doc [--html] [--deep]  为当前项目生成介绍文档
+                          --html  同时导出 HTML
+                          --deep  多阶段深度生成（分析→大纲→6 章→润色，
+                                   token 消耗 3–5 倍，质量显著提升）
   /learn            学习路径建议
   /optimize         优化建议
   /extend           二开建议
@@ -244,19 +247,138 @@ def _switch_to(sess: Session, repo: RepoRef) -> None:
     sess.console.print(Markdown(text))
 
 
+def _doc_pipeline_deep(sess: Session, filename: str) -> list[Path]:
+    """Multi-stage document generation for /doc --deep.
+
+    Splits the work into 4 focused stages so the model doesn't cut corners:
+      1) Deep analysis   — re-run SOP:project_analyze with stricter depth
+      2) Outline         — produce and sanity-check the chapter-by-chapter skeleton
+      3) Draft           — fill each chapter one by one
+      4) Polish + save   — consistency pass + write_output
+
+    Each stage is an independent agent run; we don't accumulate stage-1 tool
+    traces into stage-2's context. The key artifacts (project profile JSON,
+    outline, per-chapter drafts) are passed forward explicitly via the next
+    prompt, keeping every stage's context lean.
+    """
+    console = sess.console
+    repo = sess.current_repo
+    assert repo is not None
+
+    console.print("[cyan]───[ /doc --deep 流水线 ]───[/cyan]")
+
+    # Stage 1: deep analysis, output a project profile JSON.
+    console.print("[cyan]· Stage 1/4 深度分析项目…[/cyan]")
+    profile_prompt = (
+        f"严格按 SOP:project_analyze 的深度采样要求分析 {repo.slug}。\n"
+        f"**本轮唯一产出**：只输出一段合法的 JSON，对应 SOP 里定义的\"项目画像\"结构。\n"
+        f"不要输出 Markdown、不要寒暄、不要解释——只输出一个 JSON 对象。\n"
+        f"如果有字段信息不足，填 null 或空数组，不要瞎编。"
+    )
+    profile_text, _ = _run_agent(sess, profile_prompt, task_type="project_analyze")
+    profile_json = _extract_json_block(profile_text)
+    if profile_json:
+        console.print("[dim]✓ 项目画像已生成[/dim]")
+    else:
+        console.print("[yellow]⚠ 未能解析项目画像 JSON，继续但效果可能打折[/yellow]")
+        profile_json = profile_text  # 兜底：直接把文本传到下一步
+
+    # Stage 2: outline.
+    console.print("[cyan]· Stage 2/4 起草大纲…[/cyan]")
+    outline_prompt = (
+        f"基于下面的项目画像，按 SOP:doc_generate 的 6 章结构起草文档大纲。\n"
+        f"**本轮唯一产出**：Markdown 格式的大纲，每章列出：\n"
+        f"  - 核心论点一句话\n"
+        f"  - 要用到的类比（如第 1/3/4 章）\n"
+        f"  - 需要引用的代码 path:line 清单（如第 3/5 章）\n"
+        f"  - 预估字数\n"
+        f"不要开始写正文。\n\n"
+        f"项目画像：\n```json\n{profile_json}\n```"
+    )
+    outline_text, _ = _run_agent(sess, outline_prompt, task_type="doc_outline")
+    console.print("[dim]✓ 大纲完成[/dim]")
+
+    # Stage 3: draft each chapter one by one. Keep each draft independent
+    # to avoid the model getting lazy on later chapters.
+    console.print("[cyan]· Stage 3/4 分章起草（6 章）…[/cyan]")
+    chapter_titles = [
+        ("1. 一分钟看懂", "面向完全小白。必有类比，禁止术语首次出现不解释。"),
+        ("2. 第一次跑起来", "5 分钟看到第一个效果。命令带中文注释、代码带逐行解读。"),
+        ("3. 核心概念", "3–5 个概念，每个都要：一句话定义 + 类比 + 真实代码片段（path:line）。"),
+        ("4. 项目地图", "整体比喻 + 目录速查表（每个目录写清楚\"想做 X 时去这里\"）。"),
+        ("5. 典型请求生命周期", "必须有 ASCII 流程图 + 逐步源码解读 + 一个 20–30 行的 mini 实现揭示原理。"),
+        ("6. 下一步", "3 个必读文件 + 3 个由易到难练习 + 5–10 条新手 FAQ。"),
+    ]
+    chapters: list[str] = []
+    for idx, (title, guidance) in enumerate(chapter_titles, start=1):
+        console.print(f"[dim]  ↳ 第 {idx} 章：{title}[/dim]")
+        chapter_prompt = (
+            f"基于下面的项目画像和大纲，写 SOP:doc_generate 的第 {idx} 章「{title}」正文。\n"
+            f"要求：\n- {guidance}\n"
+            f"- 只输出这一章的 Markdown，不要写别的章节。\n"
+            f"- 不要寒暄，直接开始章节标题与内容。\n"
+            f"- 字数参考：第 1/6 章 300–500，第 2/3/4 章 400–700，第 5 章 600–900。\n\n"
+            f"项目画像：\n```json\n{profile_json}\n```\n\n"
+            f"大纲：\n{outline_text}"
+        )
+        chapter_text, _ = _run_agent(sess, chapter_prompt, task_type=f"doc_chapter_{idx}")
+        chapters.append(chapter_text.strip())
+
+    # Stage 4: polish and persist.
+    console.print("[cyan]· Stage 4/4 整合润色并保存…[/cyan]")
+    rough_doc = "\n\n".join(chapters)
+    polish_prompt = (
+        f"下面是分 6 章起草的完整草稿。请做一次**整合润色**：\n"
+        f"- 消除重复话术\n"
+        f"- 补上章节间的过渡句\n"
+        f"- 统一语气和人称\n"
+        f"- 检查 SOP:doc_generate 的 8 条硬约束与自检清单，修正违规\n"
+        f"- 保持所有代码引用的 path:line 不变\n\n"
+        f"完成后**必须**调用 write_output，filename='{filename}'，content 为润色后的完整 Markdown。\n"
+        f"调用完 write_output 后用 1–2 句话简述你做了哪些润色。\n\n"
+        f"原始草稿：\n{rough_doc}"
+    )
+    final_text, written = _run_agent(sess, polish_prompt, task_type="doc_polish")
+    console.print(Markdown(final_text))
+    return written
+
+
+def _extract_json_block(text: str) -> str:
+    """Extract the first JSON object from a mixed text/markdown answer."""
+    import re as _re
+    # fenced ```json ... ```
+    m = _re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, _re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    # raw {...}
+    m = _re.search(r"(\{.*\})", text, _re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    return ""
+
+
 def _cmd_doc(sess: Session, arg: str) -> None:
     if sess.current_repo is None:
         sess.console.print("[yellow]还没选定项目。先贴一个 GitHub URL。[/yellow]")
         return
     want_html = "--html" in arg
+    deep_mode = "--deep" in arg
     repo = sess.current_repo
     filename = f"{repo.owner}-{repo.repo}/README.md"
-    prompt = (
-        f"为当前项目 {repo.slug} 生成项目介绍文档，严格遵循 SOP:doc_generate。"
-        f"最终必须调用 write_output 写入文件，filename='{filename}'，content 为完整 Markdown。"
-    )
-    text, written = _run_agent(sess, prompt, task_type="doc_generate")
-    sess.console.print(Markdown(text))
+
+    if deep_mode:
+        written = _doc_pipeline_deep(sess, filename)
+    else:
+        prompt = (
+            f"为当前项目 {repo.slug} 生成项目介绍文档，严格遵循 SOP:doc_generate。\n"
+            f"要求：\n"
+            f"- 6 章固定结构全部写出，每章达到 SOP 描述的深度与字数要求\n"
+            f"- 第 3、5 章必须包含真实代码片段（带 path:line）\n"
+            f"- 文档语言跟随用户之前的对话语言（默认中文）\n"
+            f"- 最后一步调用 write_output，filename='{filename}'，content 为完整 Markdown。"
+        )
+        text, written = _run_agent(sess, prompt, task_type="doc_generate")
+        sess.console.print(Markdown(text))
 
     # HTML export if requested. Prefer the actual file written by write_output;
     # fall back to the most recent markdown under the repo's output folder. (BUG-007)
