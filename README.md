@@ -267,22 +267,32 @@ pytest -q
 
 ## 🗺️ Roadmap
 
-**v0.1**（当前）
+**v0.1 / v0.2 / v0.3**（已发布）
 
 - [x] CLI REPL + 斜杠命令
-- [x] GitHub 远程采样 + 智能采样 SOP
 - [x] 分层记忆 L0–L4 + 自进化
-- [x] `/doc` Markdown + HTML
+- [x] `/doc` Markdown + HTML + `--deep` 多阶段流水线
 - [x] 5 份种子 SOP
 - [x] 用户自配 OpenAI 兼容 LLM
+- [x] `/version` 与 `/update`：查看版本与一键升级
+- [x] 本地克隆读源码（绕开 GitHub API 60/h 限流）
 
-**v0.2**（计划）
+**v0.4**（计划）
 
 - [ ] LLM 请求重试 / 退避
 - [ ] `/export` 导出对话笔记
 - [ ] GitLab / Gitee 项目支持
-- [ ] 可选的沙箱 `code_run`，解锁"修改本地代码"能力
+
+**v0.5**（架构演进，见 [ADR-001](./docs/adr/001-tool-philosophy.md)）
+
+- [ ] 引入带沙箱的 `code_run`，回归 GenericAgent 的原子工具哲学
+- [ ] 废弃 `local_list_tree` / `local_read_file` / `local_grep`，统一用 `code_run`
+- [ ] 工具数从 9 降到 7
+
+**v1.0**（远期）
+
 - [ ] 发布到 PyPI（`pip install ut-helper`）
+- [ ] 真正改用户本地代码的二开能力（依赖 v0.5 沙箱）
 
 ## 🙏 致谢
 

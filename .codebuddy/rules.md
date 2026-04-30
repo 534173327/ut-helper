@@ -61,6 +61,23 @@ feat(doc): 重构 /doc 命令，产出真正适合小白阅读的教程文档
 - 修改 SOP 等于修改 Agent 的行为，视同代码变更，需在 commit message 里讲清楚动机与约束。
 - L3 自进化产物存放于 `~/.ut-helper/memory/l3_skills/`，不入库。
 
+## 工具膨胀红线（源自 ADR-001）
+
+在 v0.5.0 引入带沙箱的 `code_run` 之前，**严禁再新增新的预制工具**。遇到需要新工具的冲动时：
+
+1. 先问：能不能让 LLM 用现有 `local_*` / `github_*` / `write_output` 组合解决？
+2. 再问：这是不是 v0.5.0 有了 `code_run` 就会自然解决的？
+3. 如果两个回答都是"是"，**不要加工具**，而是把需求追加到 `docs/adr/001-tool-philosophy.md`
+   的 "v0.5.0 前延迟需求清单" 里。
+
+背景见 [docs/adr/001-tool-philosophy.md](../docs/adr/001-tool-philosophy.md)：我们选择了"v0.5.0 引入
+带沙箱的 code_run，同时废弃 `local_*` 预制工具"的折中路线，回归 GenericAgent 的原子工具哲学。
+
+## 架构决策记录（ADR）
+
+改变设计哲学、跨模块抽象、向前兼容性、安全/隐私权衡——这些关键决策必须在 `docs/adr/` 下写一份
+ADR。详见 [docs/adr/README.md](../docs/adr/README.md)。
+
 ## 发版流程
 
 每次希望用户通过 `/update` 感知到新版本时，**必须完整走完这三步**：
