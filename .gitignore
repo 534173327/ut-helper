@@ -10,6 +10,12 @@ venv/
 .ruff_cache/
 ut-helper-output/
 .DS_Store
+
+# CodeBuddy 临时数据忽略（任意层级），但保留根目录的项目规约入库
 .codebuddy/
+!/.codebuddy/
+/.codebuddy/*
+!/.codebuddy/rules.md
+
 .idea/
 .vscode/

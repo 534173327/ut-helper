@@ -1,0 +1,62 @@
+# ut-helper 项目规约（AI 协作约束）
+
+> 本文件用于约束 AI 助手（CodeBuddy / Claude / 其他）在本项目中的工作方式。
+> 每次在本仓库内开始工作前应读一遍。
+
+## 提交（commit）规范
+
+1. **全部使用简体中文**撰写 commit message，subject 与 body 都不许用英文句子。
+   - 允许的英文：代码符号（`write_output`、`Flask`）、专有名词（GitHub、PyPI、SOP）、
+     简短技术术语（token、CLI、README）。
+2. 格式沿用 **Conventional Commits** 的 `type(scope): subject`：
+   - 常用 type：`feat` / `fix` / `docs` / `refactor` / `test` / `chore` / `perf` / `style`
+   - subject 不超过 72 字符，不以句号结尾，祈使/概括语气
+3. 重要变更必须附 **body**，用分段小标题 + bullet 说明动机、做了什么、影响范围、测试情况。
+4. body 里引用文件路径、函数名时用反引号包起来。
+5. 不混合多个无关主题到同一个 commit。
+
+### 示例
+```
+feat(doc): 重构 /doc 命令，产出真正适合小白阅读的教程文档
+
+背景
+- 旧版 /doc 输出约等于加长版 README，没达到"小白读完也能看懂"的承诺
+
+做了什么
+- 重写 `sops/doc_generate.md`：固定 6 章模板 + 硬约束
+- 新增 `/doc --deep` 四阶段流水线
+
+测试
+- 新增 `tests/test_session_helpers.py`
+- 全量：50 passed
+```
+
+## 推送规范
+
+- 远端：`origin` → Gitee，`github` → GitHub。每次提交完成后**双推**：
+  ```
+  git push origin main && git push github main
+  ```
+- 不要在 `.git/config` 里持久化密码/PAT。需要时临时内嵌凭据做一次性推送，
+  推送完立刻把 remote URL 改回不含凭据的版本。
+
+## 代码规范
+
+- Python ≥ 3.10，使用现代类型提示（`list[str] | None` 而非 `Optional[List[str]]`）。
+- 零 lint 错误为准入条件。
+- 新增能力须补单元测试；测试全绿才能提交。
+- 变更后运行：
+  ```
+  .venv/bin/python -m pytest -q
+  ```
+
+## 测试集
+
+- 位置：`tests/`，pytest 框架，离线 mock（不联网）。
+- 禁止在测试里引入真实 API Key / token / 密码。
+
+## SOP / Skill
+
+- 所有 SOP 存放于 `ut_helper/sops/*.md`。
+- 修改 SOP 等于修改 Agent 的行为，视同代码变更，需在 commit message 里讲清楚动机与约束。
+- L3 自进化产物存放于 `~/.ut-helper/memory/l3_skills/`，不入库。
