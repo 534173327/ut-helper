@@ -175,11 +175,102 @@ class UpdateResult:
     ok: bool
     message: str
     new_version: str | None = None
+    # 可选：当升级需要"潜在破坏性操作"时，apply_update 会返回 need_confirm=True
+    # 以及一个 resume_token；UI 层拿到用户确认后再次调用 apply_update(info,
+    # resume_token=token) 执行真正的动作。
+    need_confirm: bool = False
+    confirm_prompt: str | None = None
+    resume_token: str | None = None
 
 
-def apply_update(info: VersionInfo) -> UpdateResult:
-    """Perform the update based on install_mode. Caller must have already
-    asked the user for consent and made sure the tree is clean (for editable)."""
+# ---- tokens that the UI must echo back to proceed with destructive ops ----
+_RESUME_RESET_HARD = "reset-hard-to-remote"
+
+
+def _current_branch(git_root: Path) -> str | None:
+    """Return current branch name, or None if detached HEAD."""
+    try:
+        cp = _git(git_root, "symbolic-ref", "--short", "-q", "HEAD")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if cp.returncode != 0:
+        return None
+    name = cp.stdout.strip()
+    return name or None
+
+
+def _try_fetch(git_root: Path, remote: str) -> subprocess.CompletedProcess:
+    return _git(git_root, "fetch", remote, "--tags", "--prune", timeout=60.0)
+
+
+def _try_switch_to_main(git_root: Path, remote: str) -> tuple[bool, str]:
+    """Make sure we're on local `main` tracking <remote>/main.
+
+    Returns (ok, message). Safe to call whether or not we're already on main.
+    """
+    cur = _current_branch(git_root)
+    if cur == "main":
+        return True, ""
+    # Try to check out local main; create it from remote if missing.
+    if cur is None:
+        # Detached HEAD: create/reset local main to remote/main.
+        cp = _git(git_root, "checkout", "-B", "main", f"{remote}/main")
+        if cp.returncode != 0:
+            return False, (cp.stderr or cp.stdout or "").strip()
+        return True, ""
+    # On some other branch: refuse to silently move the user around.
+    return False, (
+        f"当前分支是 `{cur}` 而不是 `main`。为安全起见不自动切换，"
+        f"请手动 `git checkout main` 后重试 /update。"
+    )
+
+
+def _fast_forward(git_root: Path, remote: str) -> tuple[bool, str, bool]:
+    """Try `git merge --ff-only <remote>/main`.
+
+    Returns (ok, message, diverged). `diverged=True` signals that the merge
+    is impossible because histories diverged—caller can offer reset-hard.
+    """
+    cp = _git(git_root, "merge", "--ff-only", f"{remote}/main", timeout=30.0)
+    if cp.returncode == 0:
+        return True, "", False
+    msg = (cp.stderr or cp.stdout or "").strip()
+    # git's error wording varies by version; detect the diverging case.
+    diverging = (
+        "not possible to fast-forward" in msg.lower()
+        or "refusing to merge" in msg.lower()
+        or "diverging" in msg.lower()
+        or "non-fast-forward" in msg.lower()
+    )
+    return False, msg, diverging
+
+
+def _reset_hard(git_root: Path, remote: str) -> tuple[bool, str]:
+    cp = _git(git_root, "reset", "--hard", f"{remote}/main", timeout=30.0)
+    if cp.returncode == 0:
+        return True, ""
+    return False, (cp.stderr or cp.stdout or "").strip()
+
+
+def apply_update(
+    info: VersionInfo,
+    *,
+    resume_token: str | None = None,
+) -> UpdateResult:
+    """Perform the update based on install_mode.
+
+    Workflow for editable installs:
+      1. Reject if dirty.
+      2. Fetch remote.
+      3. If HEAD is detached / on a wrong branch: try to restore `main`.
+      4. Try fast-forward merge.
+      5. If histories have diverged (e.g. repo was force-pushed upstream):
+         - First call returns need_confirm=True with a resume_token.
+         - After the UI confirms, a second call with the same token will
+           `git reset --hard <remote>/main`.
+
+    Workflow for PyPI installs: `pip install -U ut-helper`.
+    """
     if info.install_mode is InstallMode.EDITABLE:
         if info.git_root is None:
             return UpdateResult(False, "检测到可编辑安装但找不到 .git 目录，无法自动更新。")
@@ -188,24 +279,86 @@ def apply_update(info: VersionInfo) -> UpdateResult:
                 False,
                 "本地有未提交的修改，已中止更新。请先 `git stash` 或提交后再试。",
             )
-        # Prefer 'github' remote if present, fall back to origin.
+
         remote = _pick_remote(info.git_root)
+
+        # 1) Fetch first. pull == fetch+merge, but doing it in two steps lets
+        # us give precise error messages and also recover from odd states
+        # (detached HEAD, divergent history).
         try:
-            pull = _git(info.git_root, "pull", "--ff-only", remote, "main", timeout=60.0)
+            fetch = _try_fetch(info.git_root, remote)
         except subprocess.TimeoutExpired:
-            return UpdateResult(False, "git pull 超时，请检查网络。")
-        if pull.returncode != 0:
+            return UpdateResult(False, "git fetch 超时，请检查网络。")
+        if fetch.returncode != 0:
             return UpdateResult(
                 False,
-                f"git pull 失败：\n{pull.stderr.strip() or pull.stdout.strip()}",
+                f"git fetch 失败：\n{(fetch.stderr or fetch.stdout).strip()}",
             )
-        # Re-probe local version after pull.
-        new_local = _local_version()
-        return UpdateResult(
-            True,
-            f"已拉取最新代码（来源 remote={remote}）。",
-            new_version=new_local,
-        )
+
+        # 2) Ensure we're on local `main` tracking <remote>/main.
+        ok, err = _try_switch_to_main(info.git_root, remote)
+        if not ok:
+            return UpdateResult(False, err or "无法切换到 main 分支。")
+
+        # 3) Fast-forward if possible.
+        try:
+            ok, err, diverged = _fast_forward(info.git_root, remote)
+        except subprocess.TimeoutExpired:
+            return UpdateResult(False, "git merge 超时，请检查网络。")
+        if ok:
+            new_local = _local_version()
+            return UpdateResult(
+                True,
+                f"已拉取最新代码（fast-forward，来源 {remote}）。",
+                new_version=new_local,
+            )
+
+        # 4) Diverged history: offer reset-hard with explicit user consent.
+        if diverged:
+            if resume_token != _RESUME_RESET_HARD:
+                return UpdateResult(
+                    False,
+                    "本地历史和远端已分叉（多半是上游 force-push 过导致）。"
+                    "升级需要把本地 main 重置到 `%s/main`。"
+                    "由于工作区是干净的，此操作**不会**丢失你的代码改动，"
+                    "但会丢弃本地在 main 分支上的独立 commit（如果有）。"
+                    % remote,
+                    need_confirm=True,
+                    confirm_prompt=f"是否执行 `git reset --hard {remote}/main`？",
+                    resume_token=_RESUME_RESET_HARD,
+                )
+            ok, err2 = _reset_hard(info.git_root, remote)
+            if not ok:
+                return UpdateResult(False, f"git reset --hard 失败：\n{err2}")
+            new_local = _local_version()
+            return UpdateResult(
+                True,
+                f"已把 main 重置到 {remote}/main 并同步最新代码。",
+                new_version=new_local,
+            )
+
+        # 5) Other merge errors: pass through.
+        return UpdateResult(False, f"git merge 失败：\n{err}")
+
+    if info.install_mode is InstallMode.PYPI:
+        try:
+            cp = subprocess.run(
+                ["pip", "install", "-U", "ut-helper"],
+                capture_output=True, text=True, timeout=180.0,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            return UpdateResult(False, f"无法执行 pip：{e}")
+        if cp.returncode != 0:
+            return UpdateResult(
+                False,
+                f"pip install -U 失败：\n{cp.stderr.strip()[-500:]}",
+            )
+        return UpdateResult(True, "pip 已执行升级。下次启动生效。")
+
+    return UpdateResult(
+        False,
+        "无法识别当前的安装方式（非 git checkout 也非 pip 安装），请手动更新。",
+    )
 
     if info.install_mode is InstallMode.PYPI:
         try:

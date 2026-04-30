@@ -291,6 +291,7 @@ pytest -q
 
 **v1.0**（远期）
 
+- [ ] GitLab / Gitee 项目支持
 - [ ] 发布到 PyPI（`pip install ut-helper`）
 - [ ] 真正改用户本地代码的二开能力（依赖 v0.5 沙箱）
 

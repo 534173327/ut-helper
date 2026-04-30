@@ -40,6 +40,28 @@ feat(doc): 重构 /doc 命令，产出真正适合小白阅读的教程文档
 - 不要在 `.git/config` 里持久化密码/PAT。需要时临时内嵌凭据做一次性推送，
   推送完立刻把 remote URL 改回不含凭据的版本。
 
+### 🚨 不得 force push 已发布 main（源自 v0.3.0 /update 踩坑）
+
+已经推送到 `origin/main` 或 `github/main` 的 commit **视为已发布**。对它们：
+
+- **禁止** `filter-branch` / `rebase -i` 改写 hash 再 force push
+- **禁止** `git push --force` / `--force-with-lease` 到 main 分支
+- **禁止** 删除已发布 tag 后用新内容重建
+
+要撤回一个已发布的变更，唯一正确方式是：
+
+```
+git revert <bad-sha>        # 产生一个反向 commit
+git push origin main && git push github main
+```
+
+这样保证**老用户本地的 main** 和**远端 main** 永远有共同祖先，`/update` 才能 fast-forward。
+一旦违反，所有老用户的 `/update` 都会进入"历史分叉"路径需要 `git reset --hard`，
+这种体验对用户是灾难。
+
+唯一的例外：**commit 还只在本地没推过**的情况下，可以随便 rebase/amend。
+推送之后就进入"已发布"红线。
+
 ## 代码规范
 
 - Python ≥ 3.10，使用现代类型提示（`list[str] | None` 而非 `Optional[List[str]]`）。

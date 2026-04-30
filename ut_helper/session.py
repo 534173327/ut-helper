@@ -52,6 +52,8 @@ HELP_TEXT = """可用命令：
   /learn            学习路径建议
   /optimize         优化建议
   /extend           二开建议
+  /export [--with-archive [N]]  导出当前会话为 Markdown
+                    附带 --with-archive 可一并导出最近 N 次 L4 归档（默认 5）
   /switch <url>     切换到另一个 GitHub 项目
   /clear            清除当前对话上下文（记忆保留）
   /config           重新运行配置向导
@@ -434,6 +436,47 @@ def _cmd_generic(sess: Session, sop_hint: str, task_type: str) -> None:
     sess.console.print(Markdown(text))
 
 
+def _cmd_export(sess: Session, arg: str) -> None:
+    """/export：把当前会话（可选包含历史归档）导出成 Markdown 文件。
+
+    用法：
+      /export              —— 仅导出当前会话
+      /export --with-archive [N]  —— 附带最近 N 条 L4 归档（默认 5）
+    """
+    from .exporter import export_session
+
+    include_archive = "--with-archive" in arg
+    # crude arg parsing for N
+    archive_n = 5
+    tokens = [t for t in arg.split() if t and not t.startswith("--")]
+    if tokens:
+        try:
+            archive_n = max(0, int(tokens[0]))
+        except ValueError:
+            pass
+
+    owner = sess.current_repo.owner if sess.current_repo else None
+    repo = sess.current_repo.repo if sess.current_repo else None
+
+    archived = []
+    if include_archive and sess.current_repo is not None:
+        archived = sess.memory.recent_sessions(sess.current_repo.slug, limit=archive_n)
+
+    result = export_session(
+        output_dir=sess.output_dir,
+        owner=owner,
+        repo=repo,
+        live_transcript=[m.to_dict() for m in sess.history],
+        archived_sessions=archived,
+    )
+
+    sess.console.print(
+        f"[green]✓ 已导出[/green]：{result.path}\n"
+        f"  消息 {result.messages_written} 条"
+        + (f"，附带历史归档 {result.archived_sessions_included} 次" if archived else "")
+    )
+
+
 def _render_version_panel(sess: Session, info) -> None:
     """Pretty-print a VersionInfo panel."""
     from .updater import InstallMode
@@ -528,6 +571,20 @@ def _cmd_update(sess: Session, arg: str) -> None:
     # 5) 执行
     with console.status("[cyan]正在更新…[/cyan]", spinner="dots"):
         result = apply_update(info)
+
+    # 5a) 需要二次确认的破坏性操作（如历史分叉时的 reset --hard）
+    if not result.ok and result.need_confirm and result.resume_token:
+        console.print(f"[yellow]{result.message}[/yellow]")
+        try:
+            go2 = confirm(result.confirm_prompt or "是否继续？")
+        except (KeyboardInterrupt, EOFError):
+            console.print("[dim]已取消。[/dim]")
+            return
+        if not go2:
+            console.print("[dim]已取消。[/dim]")
+            return
+        with console.status("[cyan]正在执行强制同步…[/cyan]", spinner="dots"):
+            result = apply_update(info, resume_token=result.resume_token)
 
     if result.ok:
         console.print(f"[green]✓ 更新成功：[/green]{result.message}")
@@ -627,6 +684,9 @@ def run_repl(cfg: AppConfig) -> None:
                 continue
             if cmd == "/extend":
                 _cmd_generic(sess, "SOP:extend_suggest", task_type="extend_suggest")
+                continue
+            if cmd == "/export":
+                _cmd_export(sess, arg)
                 continue
             if cmd == "/version":
                 _cmd_version(sess, arg)
