@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import base64
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -14,7 +15,58 @@ GITHUB_API = "https://api.github.com"
 
 
 class GitHubRateLimitError(RuntimeError):
-    """Raised when GitHub API returns 403/429 with rate-limit headers exhausted."""
+    """Raised when GitHub API returns 403/429 with rate-limit exhausted.
+
+    Carries structured context (reset time, limit, whether request was
+    authenticated) so the caller can surface actionable guidance to the LLM.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        authed: bool,
+        limit: int | None = None,
+        remaining: int | None = None,
+        reset_epoch: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.authed = authed
+        self.limit = limit
+        self.remaining = remaining
+        self.reset_epoch = reset_epoch
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "error": "github_rate_limited",
+            "message": str(self),
+            "authed": self.authed,
+            "limit": self.limit,
+            "remaining": self.remaining,
+        }
+        if self.reset_epoch:
+            d["reset_epoch"] = self.reset_epoch
+            wait = max(0, self.reset_epoch - int(time.time()))
+            d["reset_in_seconds"] = wait
+            d["reset_in_minutes"] = round(wait / 60, 1)
+        # Hint the LLM how to recover.
+        d["recovery_hints"] = _recovery_hints(self.authed)
+        return d
+
+
+def _recovery_hints(authed: bool) -> list[str]:
+    hints = [
+        # This is the strategic fallback — no API quota at all.
+        "调用 github_prepare_local 把仓库克隆到本地（不受 API 限流影响），然后用 local_list_tree / local_read_file / local_grep 读文件。",
+    ]
+    if not authed:
+        hints.append(
+            "或者让用户执行 `ut-helper config` 配置 GitHub personal access token，"
+            "匿名 60 次/小时 → 认证后 5000 次/小时；只需要 public_repo 权限。"
+        )
+    else:
+        hints.append("或者等 reset 时间到了再重试。")
+    return hints
 
 
 @dataclass
@@ -55,7 +107,7 @@ class GitHubClient:
         h = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "ut-helper/0.1",
+            "User-Agent": "ut-helper",
         }
         if self.token:
             h["Authorization"] = f"Bearer {self.token}"
@@ -66,11 +118,34 @@ class GitHubClient:
         with httpx.Client(timeout=self.timeout) as client:
             r = client.get(url, headers=self._headers(), params=params)
         if r.status_code in (403, 429):
-            remaining = r.headers.get("X-RateLimit-Remaining")
-            if remaining == "0":
+            remaining_hdr = r.headers.get("X-RateLimit-Remaining")
+            if remaining_hdr == "0":
+                def _int(h: str) -> int | None:
+                    v = r.headers.get(h)
+                    try:
+                        return int(v) if v is not None else None
+                    except ValueError:
+                        return None
+
+                reset = _int("X-RateLimit-Reset")
+                limit = _int("X-RateLimit-Limit")
+                wait_min = None
+                if reset:
+                    wait_min = max(0, round((reset - int(time.time())) / 60, 1))
+                msg = (
+                    f"GitHub API 速率限制已触发"
+                    f"（{'已认证' if self.token else '匿名'} 配额，"
+                    f"上限 {limit}/h"
+                )
+                if wait_min is not None:
+                    msg += f"，重置还需约 {wait_min} 分钟"
+                msg += ")。"
                 raise GitHubRateLimitError(
-                    "GitHub API 速率限制已触发。建议在配置中填入 personal access token："
-                    "运行 `ut-helper config`，将 [github].token 设为你的 PAT。"
+                    msg,
+                    authed=bool(self.token),
+                    limit=limit,
+                    remaining=0,
+                    reset_epoch=reset,
                 )
         return r
 

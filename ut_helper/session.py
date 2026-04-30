@@ -85,6 +85,17 @@ class Session:
 def _build_system_prompt(cfg: AppConfig, memory: MemoryStore, repo: RepoRef | None) -> str:
     parts = [memory.read_l0()]
 
+    # 兼容老用户（其 L0 文件早于 v0.3.0 生成，没有"工具选型"章节），
+    # 这里始终追加一段工具选型硬约束，保证即使老 L0 也能吃到新策略。
+    parts.append(
+        "\n## 工具选型硬约束\n"
+        "- 读任何源码文件：**先** `github_prepare_local`（或直接调 local_*，会自动 clone），"
+        "  **然后**用 `local_list_tree` / `local_read_file` / `local_grep`。\n"
+        "- 不要重复用 `github_get_tree` / `github_get_file` 读源码——那会烧 API 配额。\n"
+        "- 遇到 `github_rate_limited` 错误：**立刻切** local_*，不要向用户报错、不要让用户配 PAT。\n"
+        "- 只有连 `github_prepare_local` 都失败时，才需要告知用户具体原因并给出修复建议。\n"
+    )
+
     if cfg.ui.language == "zh":
         lang_rule = "使用简体中文回答。"
     elif cfg.ui.language == "en":

@@ -1,19 +1,29 @@
 """Register ut-helper tools into a ToolRegistry.
 
 Tools exposed to the LLM:
-  - github_get_repo_info(owner, repo)
-  - github_get_tree(owner, repo, ref)
-  - github_get_file(owner, repo, path, ref)
-  - github_get_readme(owner, repo)
-  - write_output(filename, content)  # writes into the configured output_dir
+
+  GitHub REST API (rate-limited; 60/h anon, 5000/h with PAT):
+    - github_get_repo_info(owner, repo)
+    - github_get_tree(owner, repo, ref)
+    - github_get_file(owner, repo, path, ref)
+    - github_get_readme(owner, repo)
+
+  Local clone (rate-limit-free strategic fallback):
+    - github_prepare_local(owner, repo [, force_refresh])
+    - local_list_tree(owner, repo [, subpath, max_entries])
+    - local_read_file(owner, repo, path [, max_chars])
+    - local_grep(owner, repo, pattern [, glob, case_sensitive])
+
+  Output:
+    - write_output(filename, content)
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from ..ga_core.tools import Tool, ToolRegistry
+from . import git_local, local_fs
 from .github_client import GitHubClient, GitHubRateLimitError
 
 
@@ -28,20 +38,30 @@ def _truncate(text: str, limit: int) -> tuple[str, bool]:
     return text[:limit] + "\n...<truncated>", True
 
 
+def _rate_limit_payload(e: GitHubRateLimitError) -> dict:
+    """Convert a rate-limit exception into structured guidance for the LLM."""
+    return e.to_dict()
+
+
 def register_all(
     registry: ToolRegistry,
     gh: GitHubClient,
     output_dir: Path,
+    *,
+    repos_root: Path | None = None,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # ---- github_get_repo_info ----
+    # ---------------------------------------------------------------------
+    # GitHub REST API tools (rate-limited, no auth by default)
+    # ---------------------------------------------------------------------
+
     def tool_repo_info(owner: str, repo: str) -> dict:
         try:
             data = gh.get_repo(owner, repo)
         except GitHubRateLimitError as e:
-            return {"error": str(e)}
-        keep = {
+            return _rate_limit_payload(e)
+        return {
             k: data.get(k)
             for k in [
                 "full_name", "description", "language", "default_branch",
@@ -49,11 +69,10 @@ def register_all(
                 "homepage", "archived", "pushed_at", "size",
             ]
         }
-        return keep
 
     registry.register(Tool(
         name="github_get_repo_info",
-        description="获取 GitHub 仓库的元信息（描述、主语言、默认分支、topics 等）。",
+        description="获取 GitHub 仓库的元信息（描述、主语言、默认分支、topics 等）。走 API，受 60/h 匿名限流约束。",
         parameters={
             "type": "object",
             "properties": {
@@ -65,23 +84,21 @@ def register_all(
         func=tool_repo_info,
     ))
 
-    # ---- github_get_tree ----
     def tool_tree(owner: str, repo: str, ref: str) -> dict:
         try:
             tree = gh.get_tree(owner, repo, ref)
         except GitHubRateLimitError as e:
-            return {"error": str(e)}
+            return _rate_limit_payload(e)
         truncated = False
         if len(tree) > MAX_TREE_ENTRIES:
             tree = tree[:MAX_TREE_ENTRIES]
             truncated = True
-        # keep it compact
         slim = [{"path": t.get("path"), "type": t.get("type"), "size": t.get("size")} for t in tree]
         return {"entries": slim, "truncated": truncated, "count": len(slim)}
 
     registry.register(Tool(
         name="github_get_tree",
-        description="递归获取仓库在指定 ref（分支或 commit sha）下的完整目录树。大仓库会截断。",
+        description="递归获取仓库在指定 ref 下的完整目录树。走 API，大仓库会截断。若限流优先改用 local_list_tree。",
         parameters={
             "type": "object",
             "properties": {
@@ -94,12 +111,11 @@ def register_all(
         func=tool_tree,
     ))
 
-    # ---- github_get_file ----
     def tool_file(owner: str, repo: str, path: str, ref: str | None = None) -> dict:
         try:
             data = gh.get_content(owner, repo, path, ref)
         except GitHubRateLimitError as e:
-            return {"error": str(e)}
+            return _rate_limit_payload(e)
         if data is None:
             return {"error": f"not found: {path}"}
         if data.get("type") == "dir":
@@ -117,7 +133,7 @@ def register_all(
 
     registry.register(Tool(
         name="github_get_file",
-        description="读取仓库中某个文件的内容。返回的内容超过 40KB 会被截断。path 必须是仓库内相对路径。",
+        description="读取仓库中某个文件的内容（走 API，超 40KB 截断）。若限流优先改用 local_read_file。",
         parameters={
             "type": "object",
             "properties": {
@@ -131,12 +147,11 @@ def register_all(
         func=tool_file,
     ))
 
-    # ---- github_get_readme ----
     def tool_readme(owner: str, repo: str) -> dict:
         try:
             content = gh.get_readme(owner, repo)
         except GitHubRateLimitError as e:
-            return {"error": str(e)}
+            return _rate_limit_payload(e)
         if content is None:
             return {"error": "no README"}
         content, truncated = _truncate(content, MAX_FILE_CHARS)
@@ -144,7 +159,7 @@ def register_all(
 
     registry.register(Tool(
         name="github_get_readme",
-        description="读取仓库的 README 文件内容。",
+        description="读取仓库的 README 文件内容（走 API）。若限流改用 local_read_file 读 README.*。",
         parameters={
             "type": "object",
             "properties": {
@@ -156,7 +171,155 @@ def register_all(
         func=tool_readme,
     ))
 
-    # ---- write_output ----
+    # ---------------------------------------------------------------------
+    # Local clone tools (no API rate limit; strategic primary path)
+    # ---------------------------------------------------------------------
+
+    def tool_prepare_local(owner: str, repo: str, force_refresh: bool = False) -> dict:
+        try:
+            prepared = git_local.prepare(
+                owner, repo,
+                repos_root=repos_root,
+                force_refresh=bool(force_refresh),
+            )
+        except git_local.GitNotAvailableError as e:
+            return {"error": "git_not_available", "message": str(e)}
+        except git_local.GitCloneError as e:
+            return {"error": "git_clone_failed", "message": str(e)}
+        return {
+            "path": str(prepared.path),
+            "sha": prepared.sha,
+            "source_url": prepared.source_url,
+            "action": prepared.action,  # cloned / pulled / reused
+            "fresh": prepared.fresh,
+        }
+
+    registry.register(Tool(
+        name="github_prepare_local",
+        description=(
+            "把 GitHub 仓库（浅）克隆到本地缓存目录（~/.ut-helper/repos/），"
+            "返回本地路径。**不走 API，不受限流**。缓存 TTL 24 小时，超时自动 pull。"
+            "这是读取源码文件的首选工具——先 prepare_local，再用 local_* 系列读文件。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string"},
+                "repo": {"type": "string"},
+                "force_refresh": {"type": "boolean", "description": "跳过 TTL 强制 pull 最新"},
+            },
+            "required": ["owner", "repo"],
+        },
+        func=tool_prepare_local,
+    ))
+
+    def _prepared_path(owner: str, repo: str) -> tuple[Path | None, dict | None]:
+        """Resolve the local worktree; returns (path, error_dict)."""
+        try:
+            prepared = git_local.prepare(owner, repo, repos_root=repos_root)
+        except git_local.GitNotAvailableError as e:
+            return None, {"error": "git_not_available", "message": str(e)}
+        except git_local.GitCloneError as e:
+            return None, {"error": "git_clone_failed", "message": str(e)}
+        return prepared.path, None
+
+    def tool_local_list_tree(
+        owner: str, repo: str,
+        subpath: str = "",
+        max_entries: int = local_fs.MAX_TREE_ENTRIES,
+    ) -> dict:
+        path, err = _prepared_path(owner, repo)
+        if err:
+            return err
+        return local_fs.list_tree(path, subpath=subpath, max_entries=int(max_entries))
+
+    registry.register(Tool(
+        name="local_list_tree",
+        description=(
+            "列出已克隆到本地的仓库的文件树（默认忽略 .git / node_modules / __pycache__ 等噪音目录，"
+            "并跳过二进制文件）。首次调用会自动克隆。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string"},
+                "repo": {"type": "string"},
+                "subpath": {"type": "string", "description": "相对仓库根的子目录（留空即全仓库）"},
+                "max_entries": {"type": "integer", "default": local_fs.MAX_TREE_ENTRIES},
+            },
+            "required": ["owner", "repo"],
+        },
+        func=tool_local_list_tree,
+    ))
+
+    def tool_local_read_file(
+        owner: str, repo: str, path: str,
+        max_chars: int = local_fs.MAX_FILE_CHARS,
+    ) -> dict:
+        repo_path, err = _prepared_path(owner, repo)
+        if err:
+            return err
+        return local_fs.read_file(repo_path, path=path, max_chars=int(max_chars))
+
+    registry.register(Tool(
+        name="local_read_file",
+        description=(
+            "读取已克隆到本地的仓库中某个文件的文本内容（超 40KB 自动截断，二进制文件拒绝）。"
+            "首次调用会自动克隆。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string"},
+                "repo": {"type": "string"},
+                "path": {"type": "string", "description": "相对仓库根的文件路径"},
+                "max_chars": {"type": "integer", "default": local_fs.MAX_FILE_CHARS},
+            },
+            "required": ["owner", "repo", "path"],
+        },
+        func=tool_local_read_file,
+    ))
+
+    def tool_local_grep(
+        owner: str, repo: str,
+        pattern: str,
+        glob: str | None = None,
+        case_sensitive: bool = False,
+    ) -> dict:
+        repo_path, err = _prepared_path(owner, repo)
+        if err:
+            return err
+        return local_fs.grep(
+            repo_path,
+            pattern=pattern,
+            glob=glob,
+            case_sensitive=bool(case_sensitive),
+        )
+
+    registry.register(Tool(
+        name="local_grep",
+        description=(
+            "在已克隆到本地的仓库里用正则搜索（跳过 .git/node_modules 等噪音、跳过二进制文件）。"
+            "用于快速定位符号/配置项/关键字。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string"},
+                "repo": {"type": "string"},
+                "pattern": {"type": "string", "description": "Python 正则表达式"},
+                "glob": {"type": ["string", "null"], "description": "可选的 glob 过滤，如 '*.py'"},
+                "case_sensitive": {"type": "boolean", "default": False},
+            },
+            "required": ["owner", "repo", "pattern"],
+        },
+        func=tool_local_grep,
+    ))
+
+    # ---------------------------------------------------------------------
+    # Output
+    # ---------------------------------------------------------------------
+
     def tool_write_output(filename: str, content) -> dict:
         # Type guard: content must be a string (BUG-006).
         if not isinstance(filename, str) or not filename.strip():

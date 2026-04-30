@@ -90,16 +90,20 @@ CLI 无 GUI，LLM 你自己接（OpenAI 兼容即可），所有记忆存本地�
 
 学习一个大项目，不可能把几万个文件全喂给 LLM。ut-helper 的 SOP 流程：
 
-1. `github_get_repo_info` → 拿元信息（主语言、默认分支、topics）
-2. `github_get_readme` → 读 README（最重要的入门线索）
-3. `github_get_tree` → 递归目录树（自动截断到 2000 条）
-4. LLM 看目录结构自己挑 **≤6 个** 高信息密度文件：
+1. `github_prepare_local` → 浅克隆到 `~/.ut-helper/repos/`（**不走 API，不受 60/h 限流**，TTL 24h 自动 pull）
+2. `local_read_file` 读 `README.md` / `pyproject.toml` 等
+3. `local_list_tree` 查看完整文件树（自动过滤 `.git` / `node_modules` / 二进制等噪音）
+4. LLM 自己挑 **≤6 个** 高信息密度文件并用 `local_read_file` 读：
    - 清单类：`pyproject.toml` / `package.json` / `go.mod` / `Cargo.toml` …
    - 入口：`main.*` / `app.*` / `__init__.py` / `cmd/.../main.go`
    - 架构：`ARCHITECTURE.md` / `Dockerfile` / 顶层 `Makefile`
-5. 按需 `github_get_file` 读进来，合成项目速写，写入 L2 Facts
+5. 需要定位符号时 `local_grep pattern=... glob="*.py"` 直接搜
 
-**结果**：一个 10 万行的项目，上下文占用通常 < 30K token。
+**结果**：一个 10 万行的项目，上下文占用通常 < 30K token，且全程不消耗 GitHub API 配额。
+
+> 为什么不直接用 GitHub REST API？匿名只有 60 次/小时，一次分析就能耗尽；配 PAT 也只是
+> 从 60 提到 5000。我们选择**本地浅克隆作为默认路径**：不限量、更快、断网情况下也能
+> 读缓存内容。API 工具保留作为元信息查询（stars / topics / default_branch）的轻量补充。
 
 ### 2. 分层记忆（L0–L4）
 
