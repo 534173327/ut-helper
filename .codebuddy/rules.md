@@ -60,3 +60,27 @@ feat(doc): 重构 /doc 命令，产出真正适合小白阅读的教程文档
 - 所有 SOP 存放于 `ut_helper/sops/*.md`。
 - 修改 SOP 等于修改 Agent 的行为，视同代码变更，需在 commit message 里讲清楚动机与约束。
 - L3 自进化产物存放于 `~/.ut-helper/memory/l3_skills/`，不入库。
+
+## 发版流程
+
+每次希望用户通过 `/update` 感知到新版本时，**必须完整走完这三步**：
+
+1. **同步版本号**：
+   - `pyproject.toml` 里 `[project].version` 升版（遵循 SemVer：break → major，feat → minor，fix → patch）
+   - `ut_helper/__init__.py` 里 `__version__` 同步为相同字符串
+2. **打 Git tag**：
+   ```bash
+   git tag -a vX.Y.Z -m "vX.Y.Z: 简短发版说明（中文）"
+   ```
+   - tag 名必须以小写 `v` 开头，如 `v0.1.1`、`v0.2.0`
+   - 带注解（`-a`）的 tag，message 用中文写本次版本要点
+3. **推送 main 与 tag 到两个远端**：
+   ```bash
+   git push origin main && git push origin vX.Y.Z
+   git push github main && git push github vX.Y.Z
+   ```
+
+发版后验证：
+- 在任意装有 ut-helper 的机器执行 `/version` 应看到 "有新版本"
+- 执行 `/update` 能完成升级（editable 走 git pull，pip 安装走 `pip install -U`）
+

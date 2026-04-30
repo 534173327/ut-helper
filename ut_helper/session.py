@@ -55,6 +55,8 @@ HELP_TEXT = """可用命令：
   /switch <url>     切换到另一个 GitHub 项目
   /clear            清除当前对话上下文（记忆保留）
   /config           重新运行配置向导
+  /version          查看当前版本与远端最新版
+  /update           检查并更新到最新版（询问确认后执行）
   /help             显示此帮助
   /exit             退出
 
@@ -421,6 +423,113 @@ def _cmd_generic(sess: Session, sop_hint: str, task_type: str) -> None:
     sess.console.print(Markdown(text))
 
 
+def _render_version_panel(sess: Session, info) -> None:
+    """Pretty-print a VersionInfo panel."""
+    from .updater import InstallMode
+    console = sess.console
+
+    lines = [f"本地版本：[bold]{info.local}[/bold]"]
+    if info.remote:
+        if info.has_update:
+            lines.append(
+                f"远端最新：[bold yellow]{info.remote}[/bold yellow]"
+                f"（来源 {info.remote_source}） ← 有新版本"
+            )
+        else:
+            lines.append(
+                f"远端最新：[bold green]{info.remote}[/bold green]"
+                f"（来源 {info.remote_source}） ← 已是最新"
+            )
+    else:
+        lines.append("远端最新：[dim]查询失败（网络或 API 不可达）[/dim]")
+
+    mode_label = {
+        InstallMode.EDITABLE: "可编辑安装（git clone + pip install -e .）",
+        InstallMode.PYPI: "pip 安装（PyPI 或 wheel）",
+        InstallMode.UNKNOWN: "未知",
+    }.get(info.install_mode, "未知")
+    lines.append(f"安装方式：{mode_label}")
+    lines.append(f"安装路径：[dim]{info.install_path}[/dim]")
+    if info.git_root:
+        lines.append(f"仓库目录：[dim]{info.git_root}[/dim]")
+        if info.is_dirty:
+            lines.append("[yellow]⚠ 工作区有未提交修改[/yellow]")
+
+    console.print(Panel.fit("\n".join(lines), title="ut-helper", border_style="cyan"))
+
+
+def _cmd_version(sess: Session, arg: str) -> None:
+    """/version：只看版本，不执行任何更新动作。"""
+    from .updater import probe_version
+    with sess.console.status("[cyan]正在查询版本信息…[/cyan]", spinner="dots"):
+        info = probe_version(check_remote=True)
+    _render_version_panel(sess, info)
+    if info.has_update:
+        sess.console.print("[dim]↳ 如需更新，执行 [bold]/update[/bold]。[/dim]")
+
+
+def _cmd_update(sess: Session, arg: str) -> None:
+    """/update：检查 → 确认 → 应用更新。全程由用户拍板。"""
+    from prompt_toolkit.shortcuts import confirm
+    from .updater import apply_update, InstallMode, probe_version
+
+    console = sess.console
+
+    with console.status("[cyan]正在查询版本信息…[/cyan]", spinner="dots"):
+        info = probe_version(check_remote=True)
+    _render_version_panel(sess, info)
+
+    # 1) 已是最新（或查询失败）——不动
+    if not info.has_update:
+        if info.remote is None:
+            console.print("[yellow]无法判断是否有新版本，已中止更新。[/yellow]")
+        else:
+            console.print("[green]当前已是最新版本，无需更新。[/green]")
+        return
+
+    # 2) dirty 阻止（editable 场景）
+    if info.install_mode is InstallMode.EDITABLE and info.is_dirty:
+        console.print(
+            "[red]检测到本地有未提交的修改，已中止更新。[/red]\n"
+            "请在仓库目录执行 [bold]git stash[/bold] 或先提交你的改动，再重新 /update。"
+        )
+        return
+
+    # 3) 未知安装方式——给指引不自动执行
+    if info.install_mode is InstallMode.UNKNOWN:
+        console.print(
+            "[yellow]无法识别当前安装方式，无法自动更新。请手动升级：[/yellow]\n"
+            "  - 若 git 克隆安装：`cd <repo> && git pull`\n"
+            "  - 若 pip 安装：`pip install -U ut-helper`"
+        )
+        return
+
+    # 4) 交互确认（由用户决定是否真更新）
+    try:
+        go = confirm(f"是否将 {info.local} 升级到 {info.remote}？")
+    except (KeyboardInterrupt, EOFError):
+        console.print("[dim]已取消。[/dim]")
+        return
+    if not go:
+        console.print("[dim]已取消。[/dim]")
+        return
+
+    # 5) 执行
+    with console.status("[cyan]正在更新…[/cyan]", spinner="dots"):
+        result = apply_update(info)
+
+    if result.ok:
+        console.print(f"[green]✓ 更新成功：[/green]{result.message}")
+        if result.new_version:
+            console.print(f"  新版本号：[bold]{result.new_version}[/bold]")
+        console.print(
+            "[dim]Python 源码更新在**下次启动** ut-helper 时生效；"
+            "本次对话仍运行在旧版本上。[/dim]"
+        )
+    else:
+        console.print(f"[red]✗ 更新失败：[/red]{result.message}")
+
+
 def _save_state_snapshot(sess: Session) -> None:
     if sess.current_repo is None:
         return
@@ -507,6 +616,12 @@ def run_repl(cfg: AppConfig) -> None:
                 continue
             if cmd == "/extend":
                 _cmd_generic(sess, "SOP:extend_suggest", task_type="extend_suggest")
+                continue
+            if cmd == "/version":
+                _cmd_version(sess, arg)
+                continue
+            if cmd == "/update":
+                _cmd_update(sess, arg)
                 continue
             console.print(f"[yellow]未知命令：{cmd}。输入 /help 查看。[/yellow]")
             continue

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ut-helper"
-version = "0.1.0"
+version = "0.2.0"
 description = "A CLI agent that helps you learn any open-source project on GitHub."
 readme = "README.md"
 requires-python = ">=3.10"
